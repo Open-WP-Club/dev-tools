@@ -1,0 +1,750 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Runs the Open WP Club quality checks on the plugin in the current directory.
+ *
+ *   owc-check             every check (the pre-push hook runs this)
+ *   owc-check --staged    the fast checks, on the files staged for commit
+ *                         (the pre-commit hook runs this)
+ *   owc-check --ci        every check, with output for GitHub Actions
+ *   owc-check --only=phpcs,phpstan    or --skip=audit,js
+ *   owc-check --fix       let PHPCBF fix what it can, then check
+ *   owc-check --baseline  record the current PHPCS and PHPStan findings as the
+ *                         baseline, so only new findings fail
+ *   owc-check --init      write phpcs.xml.dist and phpstan.neon.dist for this plugin
+ *   owc-check --list      list the checks
+ *
+ * A plugin turns a check off in composer.json:
+ *   "extra": { "owc-check": { "skip": ["license"] } }
+ *
+ * @package OpenWPClub\DevTools
+ */
+
+declare( strict_types=1 );
+
+namespace OpenWPClub\DevTools;
+
+const CHECKS = [
+	'files'   => 'No secrets, dumps or local config files in the repository',
+	'secrets' => 'No keys, tokens or passwords in the code (plus gitleaks when installed)',
+	'lint'    => 'php -l on every PHP file',
+	'header'  => 'Plugin header: version, constant, text domain, PHP and WordPress requirements',
+	'license' => 'LICENSE file matches the GPL license in the header',
+	'guard'   => 'Every PHP file stops when loaded outside WordPress; uninstall.php checks WP_UNINSTALL_PLUGIN',
+	'phpcs'   => 'WordPress coding standard and security sniffs (PHPCS)',
+	'phpstan' => 'Static analysis (PHPStan)',
+	'phpunit' => 'PHPUnit tests',
+	'js'      => 'JavaScript syntax and tests',
+	'audit'   => 'Known vulnerabilities in Composer and npm dependencies',
+];
+
+// Checks the pre-commit hook runs: quick, and limited to the staged files.
+const STAGED_CHECKS = [ 'files', 'secrets', 'lint', 'header', 'guard', 'phpcs', 'js' ];
+
+final class Runner {
+
+	private string $root;
+	private array $options;
+	private bool $color;
+	private array $results = [];
+	private ?array $all_files = null;
+
+	public function __construct( array $argv ) {
+		$this->options = self::parse_options( array_slice( $argv, 1 ) );
+		$this->root    = self::find_root();
+		$this->color   = ! isset( $this->options['ci'] ) && function_exists( 'posix_isatty' ) && posix_isatty( STDOUT );
+		chdir( $this->root );
+	}
+
+	public function run(): int {
+		if ( isset( $this->options['help'] ) || isset( $this->options['h'] ) ) {
+			$this->print_help();
+			return 0;
+		}
+		if ( isset( $this->options['list'] ) ) {
+			foreach ( CHECKS as $name => $description ) {
+				printf( "  %-8s %s\n", $name, $description );
+			}
+			return 0;
+		}
+		if ( isset( $this->options['init'] ) ) {
+			return ( new Init( $this->root ) )->run() ? 0 : 1;
+		}
+		if ( isset( $this->options['baseline'] ) ) {
+			return $this->write_baselines();
+		}
+
+		$checks = $this->selected_checks();
+		$start  = microtime( true );
+		foreach ( $checks as $name ) {
+			$this->heading( $name );
+			$check_start = microtime( true );
+			$result      = $this->{'check_' . $name}();
+			$this->results[ $name ] = [ $result, microtime( true ) - $check_start ];
+		}
+
+		return $this->summary( microtime( true ) - $start );
+	}
+
+	// ---------------------------------------------------------------------
+	// Checks. Each returns 'pass', 'fail', 'skip: reason' or 'warn: reason'.
+	// ---------------------------------------------------------------------
+
+	private function check_files(): string {
+		$bad_names = '/(^|\/)(\.env(\..+)?|wp-config\.php|debug\.log|error_log|.*\.(sql|sql\.gz|sqlite|pem|key|p12|pfx|bak|swp)|id_rsa|id_ed25519|\.htpasswd|auth\.json)$/i';
+		$allowed   = '/(^|\/)\.env\.(example|dist|sample)$/i';
+		$found     = [];
+		foreach ( $this->files() as $file ) {
+			if ( preg_match( $bad_names, $file ) && ! preg_match( $allowed, $file ) ) {
+				$found[] = $file;
+			}
+		}
+		if ( $found ) {
+			$this->error( 'These files must not be committed: remove them and add them to .gitignore.' );
+			foreach ( $found as $file ) {
+				$this->line( '  ' . $file );
+			}
+			return 'fail';
+		}
+		return 'pass';
+	}
+
+	private function check_secrets(): string {
+		$patterns = [
+			'private key'          => '/-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY( BLOCK)?-----/',
+			'AWS access key'       => '/\b(AKIA|ASIA)[0-9A-Z]{16}\b/',
+			'GitHub token'         => '/\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/',
+			'Slack token'          => '/\bxox[abposr]-[A-Za-z0-9-]{10,}/',
+			'Stripe live key'      => '/\b(sk|rk)_live_[A-Za-z0-9]{20,}/',
+			'Google API key'       => '/\bAIza[0-9A-Za-z_\-]{35}\b/',
+			'OpenAI/Anthropic key' => '/\bsk-(ant-|proj-)?[A-Za-z0-9_\-]{32,}/',
+			'password in a URL'    => '#[a-z][a-z0-9+.-]*://[^/\s:@\'"]+:[^/\s:@\'"]{3,}@[a-z0-9.-]+#i',
+		];
+		$found = [];
+		foreach ( $this->files() as $file ) {
+			if ( ! is_file( $file ) || filesize( $file ) > 1024 * 1024 || preg_match( '/\.(png|jpe?g|gif|webp|ico|woff2?|ttf|eot|zip|gz|mo|pdf)$/i', $file ) ) {
+				continue;
+			}
+			$content = (string) file_get_contents( $file );
+			foreach ( $patterns as $label => $pattern ) {
+				if ( preg_match_all( $pattern, $content, $matches, PREG_OFFSET_CAPTURE ) ) {
+					foreach ( $matches[0] as [ $match, $offset ] ) {
+						// The documentation example in a URL is fine.
+						if ( 'password in a URL' === $label && preg_match( '/(user|username|example|password|pass|xxx|\$|%s|\{)/i', $match ) ) {
+							continue;
+						}
+						$line    = substr_count( substr( $content, 0, $offset ), "\n" ) + 1;
+						$found[] = sprintf( '%s:%d  %s', $file, $line, $label );
+					}
+				}
+			}
+		}
+		if ( $found ) {
+			$this->error( 'Possible secrets. Remove them and rotate them: a pushed secret is public.' );
+			foreach ( $found as $entry ) {
+				$this->line( '  ' . $entry );
+			}
+			return 'fail';
+		}
+
+		if ( ! $this->which( 'gitleaks' ) ) {
+			return isset( $this->options['ci'] ) ? 'pass' : 'warn: gitleaks is not installed (brew install gitleaks) - only the built-in patterns ran';
+		}
+		$command = $this->staged()
+			? 'gitleaks git --pre-commit --staged --no-banner --redact'
+			: 'gitleaks git --no-banner --redact --log-opts=' . escapeshellarg( '--all' );
+		return $this->exec( $command ) ? 'pass' : 'fail';
+	}
+
+	private function check_lint(): string {
+		$files = $this->php_files( false );
+		if ( ! $files ) {
+			return 'skip: no PHP files';
+		}
+		$failed = 0;
+		foreach ( $files as $file ) {
+			$output = [];
+			exec( escapeshellarg( PHP_BINARY ) . ' -d display_errors=1 -l ' . escapeshellarg( $file ) . ' 2>&1', $output, $code );
+			if ( 0 !== $code ) {
+				++$failed;
+				$this->line( implode( "\n", array_filter( $output, static fn( $l ) => ! str_starts_with( $l, 'Errors parsing' ) ) ) );
+			}
+		}
+		return $failed ? 'fail' : 'pass';
+	}
+
+	private function check_header(): string {
+		$main = $this->main_file();
+		if ( ! $main ) {
+			return 'skip: no file with a "Plugin Name:" header (not a plugin)';
+		}
+		if ( $this->staged() && ! in_array( $main, $this->files(), true ) && ! in_array( 'readme.txt', $this->files(), true ) ) {
+			return 'skip: plugin header not changed';
+		}
+		$header   = self::read_header( $main );
+		$problems = [];
+
+		foreach ( [ 'Plugin Name', 'Version', 'Text Domain', 'Requires PHP', 'Requires at least', 'Author', 'License' ] as $field ) {
+			if ( empty( $header[ $field ] ) ) {
+				$problems[] = "\"$field:\" is missing";
+			}
+		}
+		if ( ! empty( $header['Version'] ) && ! preg_match( '/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/', $header['Version'] ) ) {
+			$problems[] = "Version \"{$header['Version']}\" is not semver (x.y.z)";
+		}
+		if ( ! empty( $header['Requires PHP'] ) && version_compare( $header['Requires PHP'], '8.2', '<' ) ) {
+			$problems[] = "Requires PHP is {$header['Requires PHP']}: the plugins require 8.2";
+		}
+		if ( ! empty( $header['Requires at least'] ) && version_compare( $header['Requires at least'], '6.8', '<' ) ) {
+			$problems[] = "Requires at least is {$header['Requires at least']}: the plugins require WordPress 6.8";
+		}
+		if ( ! empty( $header['Version'] ) ) {
+			$source = (string) file_get_contents( $main );
+			if ( preg_match( '/define\(\s*[\'"]([A-Z0-9_]+_VERSION)[\'"]\s*,\s*[\'"]([^\'"]+)[\'"]/', $source, $m ) ) {
+				if ( $m[2] !== $header['Version'] ) {
+					$problems[] = "{$m[1]} is {$m[2]} but the header Version is {$header['Version']}: bump them together";
+				}
+			} elseif ( ! preg_match( '/const\s+VERSION\s*=\s*[\'"]' . preg_quote( $header['Version'], '/' ) . '[\'"]/', $source ) ) {
+				$problems[] = 'no <PREFIX>_VERSION constant matching the header Version (use it for every enqueue)';
+			}
+			if ( is_file( 'readme.txt' ) && preg_match( '/^Stable tag:\s*(\S+)/mi', (string) file_get_contents( 'readme.txt' ), $m ) && $m[1] !== $header['Version'] ) {
+				$problems[] = "readme.txt Stable tag is {$m[1]} but the header Version is {$header['Version']}";
+			}
+		}
+
+		if ( $problems ) {
+			$this->error( "$main:" );
+			foreach ( $problems as $problem ) {
+				$this->line( '  ' . $problem );
+			}
+			return 'fail';
+		}
+		return 'pass';
+	}
+
+	private function check_license(): string {
+		$main = $this->main_file();
+		if ( ! $main ) {
+			return 'skip: not a plugin';
+		}
+		$declared = self::read_header( $main )['License'] ?? '';
+		if ( ! preg_match( '/GPL/i', $declared ) ) {
+			$this->error( "The header says License: \"$declared\". WordPress plugins must be GPL-compatible: use \"GPL v2 or later\"." );
+			return 'fail';
+		}
+		$file = null;
+		foreach ( [ 'LICENSE', 'LICENSE.md', 'LICENSE.txt', 'license.txt' ] as $name ) {
+			if ( is_file( $name ) ) {
+				$file = $name;
+				break;
+			}
+		}
+		if ( ! $file ) {
+			$this->error( 'There is no LICENSE file: add the GPL-2.0 text.' );
+			return 'fail';
+		}
+		$text = (string) file_get_contents( $file, false, null, 0, 4096 );
+		if ( ! preg_match( '/GNU GENERAL PUBLIC LICENSE/i', $text ) ) {
+			$this->error( "$file is not the GPL, but the plugin header declares \"$declared\": the two must match." );
+			return 'fail';
+		}
+		return 'pass';
+	}
+
+	private function check_guard(): string {
+		$problems = [];
+		foreach ( $this->php_files( true ) as $file ) {
+			$source = (string) file_get_contents( $file );
+			if ( 'uninstall.php' === $file ) {
+				if ( ! str_contains( $source, 'WP_UNINSTALL_PLUGIN' ) ) {
+					$problems[] = "$file: check defined( 'WP_UNINSTALL_PLUGIN' ) first";
+				}
+				continue;
+			}
+			// An empty "Silence is golden" index.php has nothing to protect.
+			$code = trim( (string) preg_replace( '#<\?php|//.*|/\*.*?\*/|\#.*#s', '', $source ) );
+			if ( '' === $code ) {
+				continue;
+			}
+			$head = substr( $source, 0, 3000 );
+			if ( ! preg_match( '/\b(ABSPATH|WPINC|WP_UNINSTALL_PLUGIN)\b/', $head ) ) {
+				$problems[] = "$file: add defined( 'ABSPATH' ) || exit; at the top";
+			}
+		}
+		if ( $problems ) {
+			$this->error( 'PHP files that run when opened directly:' );
+			foreach ( $problems as $problem ) {
+				$this->line( '  ' . $problem );
+			}
+			return 'fail';
+		}
+		return 'pass';
+	}
+
+	private function check_phpcs(): string {
+		if ( ! $this->config_exists( 'phpcs' ) ) {
+			return 'fail: no phpcs.xml.dist - run "vendor/bin/owc-check --init"';
+		}
+		$args = '';
+		if ( $this->staged() ) {
+			$files = $this->php_files( true );
+			if ( ! $files ) {
+				return 'skip: no staged PHP files';
+			}
+			$args = ' ' . implode( ' ', array_map( 'escapeshellarg', $files ) );
+		}
+		if ( isset( $this->options['fix'] ) ) {
+			// == to === changes behaviour: that fix is left to a person.
+			$this->exec( $this->bin( 'phpcbf' ) . ' -q --exclude=Universal.Operators.StrictComparisons' . $args );
+		}
+		$ok = $this->exec( $this->bin( 'phpcs' ) . $args );
+		if ( ! $ok && ! isset( $this->options['fix'] ) ) {
+			$this->line( 'Fix what can be fixed automatically: vendor/bin/owc-check --fix --only=phpcs' );
+		}
+		return $ok ? 'pass' : 'fail';
+	}
+
+	private function check_phpstan(): string {
+		if ( ! $this->config_exists( 'phpstan' ) ) {
+			return 'fail: no phpstan.neon.dist - run "vendor/bin/owc-check --init"';
+		}
+		$format = isset( $this->options['ci'] ) ? ' --error-format=github' : '';
+		return $this->exec( $this->bin( 'phpstan' ) . ' analyse --no-progress --memory-limit=1G' . $format ) ? 'pass' : 'fail';
+	}
+
+	private function check_phpunit(): string {
+		if ( ! is_file( 'phpunit.xml.dist' ) && ! is_file( 'phpunit.xml' ) ) {
+			return 'warn: no PHPUnit tests (tests/Unit/*Test.php and phpunit.xml.dist)';
+		}
+		return $this->exec( $this->bin( 'phpunit' ) . ' --no-progress' ) ? 'pass' : 'fail';
+	}
+
+	private function check_js(): string {
+		$sources = array_values(
+			array_filter(
+				$this->files(),
+				static fn( $f ) => preg_match( '/\.(c|m)?js$/', $f ) && ! preg_match( '/(\.min\.js$|(^|\/)(vendor|node_modules|build|dist)\/)/', $f ) && is_file( $f )
+			)
+		);
+		if ( ! $sources ) {
+			return 'skip: no JavaScript';
+		}
+		if ( ! $this->which( 'node' ) ) {
+			return 'warn: node is not installed';
+		}
+		$ok = true;
+		foreach ( $sources as $file ) {
+			$ok = $this->exec( 'node --check ' . escapeshellarg( $file ), true ) && $ok;
+		}
+		if ( $this->staged() ) {
+			return $ok ? 'pass' : 'fail';
+		}
+
+		$package = is_file( 'package.json' ) ? json_decode( (string) file_get_contents( 'package.json' ), true ) : null;
+		if ( ! empty( $package['scripts']['test'] ) ) {
+			if ( ! is_dir( 'node_modules' ) && ! empty( $package['devDependencies'] ) ) {
+				$ok = $this->exec( 'npm ci --no-audit --no-fund --silent' ) && $ok;
+			}
+			$ok = $this->exec( 'npm test --silent' ) && $ok;
+		} else {
+			$tests = glob( 'tests/js/*.test.{cjs,mjs,js}', GLOB_BRACE ) ?: [];
+			if ( $tests ) {
+				$ok = $this->exec( 'node --test ' . implode( ' ', array_map( 'escapeshellarg', $tests ) ) ) && $ok;
+			}
+		}
+		return $ok ? 'pass' : 'fail';
+	}
+
+	private function check_audit(): string {
+		$ran = false;
+		$ok  = true;
+		if ( is_file( 'composer.json' ) && $this->which( 'composer' ) ) {
+			$ran = true;
+			// Exit code 1 means vulnerabilities; 2 means abandoned packages only.
+			exec( 'composer audit --no-interaction --format=plain 2>&1', $output, $code );
+			if ( 1 === ( $code & 1 ) ) {
+				$this->line( implode( "\n", $output ) );
+				$ok = false;
+			}
+		}
+		if ( is_file( 'package-lock.json' ) && $this->which( 'npm' ) ) {
+			$ran = true;
+			$ok  = $this->exec( 'npm audit --omit=dev --audit-level=high' ) && $ok;
+		}
+		if ( ! $ran ) {
+			return 'skip: no dependencies';
+		}
+		return $ok ? 'pass' : 'fail';
+	}
+
+	// ---------------------------------------------------------------------
+	// Baselines.
+	// ---------------------------------------------------------------------
+
+	private function write_baselines(): int {
+		$ok = true;
+		if ( $this->config_exists( 'phpcs' ) ) {
+			$this->heading( 'phpcs' );
+			@unlink( 'phpcs.baseline.xml' );
+			// PHPCS exits non-zero when it finds anything: that is the point here.
+			$this->exec( $this->bin( 'phpcs' ) . ' -q --report=\\\\DR\\\\CodeSnifferBaseline\\\\Reports\\\\Baseline --report-file=phpcs.baseline.xml' );
+			$ok = is_file( 'phpcs.baseline.xml' ) && $ok;
+			$this->line( is_file( 'phpcs.baseline.xml' ) ? 'Wrote phpcs.baseline.xml' : 'Could not write phpcs.baseline.xml' );
+		}
+		if ( $this->config_exists( 'phpstan' ) ) {
+			$this->heading( 'phpstan' );
+			if ( ! is_file( 'phpstan-baseline.neon' ) ) {
+				file_put_contents( 'phpstan-baseline.neon', "parameters:\n\tignoreErrors: []\n" );
+			}
+			$ok = $this->exec( $this->bin( 'phpstan' ) . ' analyse --no-progress --memory-limit=1G --allow-empty-baseline --generate-baseline=phpstan-baseline.neon' ) && $ok;
+		}
+		$this->line( '' );
+		$this->line( $ok ? 'Baselines written. Commit them; fix the entries over time and run --baseline again to shrink them.' : 'Writing a baseline failed.' );
+		return $ok ? 0 : 1;
+	}
+
+	// ---------------------------------------------------------------------
+	// Helpers.
+	// ---------------------------------------------------------------------
+
+	private function selected_checks(): array {
+		$checks = array_keys( CHECKS );
+		if ( $this->staged() ) {
+			$checks = STAGED_CHECKS;
+		}
+		if ( ! empty( $this->options['only'] ) ) {
+			$only   = self::csv( $this->options['only'] );
+			$checks = array_values( array_filter( array_keys( CHECKS ), static fn( $c ) => in_array( $c, $only, true ) ) );
+		}
+		$skip = array_merge( self::csv( $this->options['skip'] ?? '' ), $this->configured_skips() );
+		foreach ( $skip as $name ) {
+			if ( ! isset( CHECKS[ $name ] ) ) {
+				fwrite( STDERR, "Unknown check \"$name\". Run owc-check --list.\n" );
+				exit( 2 );
+			}
+		}
+		return array_values( array_diff( $checks, $skip ) );
+	}
+
+	private function configured_skips(): array {
+		if ( ! is_file( 'composer.json' ) ) {
+			return [];
+		}
+		$composer = json_decode( (string) file_get_contents( 'composer.json' ), true );
+		return (array) ( $composer['extra']['owc-check']['skip'] ?? [] );
+	}
+
+	private function staged(): bool {
+		return isset( $this->options['staged'] );
+	}
+
+	/** Files to check: staged ones with --staged, else every tracked and new file. */
+	private function files(): array {
+		if ( null !== $this->all_files ) {
+			return $this->all_files;
+		}
+		if ( $this->staged() ) {
+			exec( 'git diff --cached --name-only --diff-filter=ACMR -z', $output );
+			$files = explode( "\0", implode( '', $output ) );
+		} elseif ( is_dir( '.git' ) || is_file( '.git' ) ) {
+			exec( 'git ls-files -z --cached --others --exclude-standard', $output );
+			$files = explode( "\0", implode( '', $output ) );
+		} else {
+			$files = [];
+			$iterator = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( '.', \FilesystemIterator::SKIP_DOTS ) );
+			foreach ( $iterator as $file ) {
+				$path = substr( $file->getPathname(), 2 );
+				if ( ! preg_match( '#(^|/)(vendor|node_modules|\.git)/#', $path ) ) {
+					$files[] = $path;
+				}
+			}
+		}
+		$this->all_files = array_values( array_filter( $files, static fn( $f ) => '' !== $f && file_exists( $f ) ) );
+		return $this->all_files;
+	}
+
+	/** PHP files; $shipped leaves out tests and tooling, which never reach a site. */
+	private function php_files( bool $shipped ): array {
+		return array_values(
+			array_filter(
+				$this->files(),
+				static function ( $file ) use ( $shipped ) {
+					if ( ! str_ends_with( $file, '.php' ) || preg_match( '#(^|/)(vendor|node_modules)/#', $file ) ) {
+						return false;
+					}
+					if ( $shipped && preg_match( '#^(tests?|bin|\.github)/|\.l10n\.php$#', $file ) ) {
+						return false;
+					}
+					return true;
+				}
+			)
+		);
+	}
+
+	private function main_file(): ?string {
+		foreach ( glob( '*.php' ) ?: [] as $file ) {
+			$head = (string) file_get_contents( $file, false, null, 0, 8192 );
+			if ( preg_match( '/^[\s\/*#@]*Plugin Name:/mi', $head ) ) {
+				return $file;
+			}
+		}
+		return null;
+	}
+
+	public static function read_header( string $file ): array {
+		$head   = (string) file_get_contents( $file, false, null, 0, 8192 );
+		$fields = [];
+		foreach ( [ 'Plugin Name', 'Plugin URI', 'Version', 'Text Domain', 'Requires PHP', 'Requires at least', 'Tested up to', 'Author', 'License' ] as $field ) {
+			if ( preg_match( '/^[\s\/*#@]*' . preg_quote( $field, '/' ) . ':(.*)$/mi', $head, $m ) ) {
+				$fields[ $field ] = trim( (string) preg_replace( '/\s*(?:\*\/|\?>).*$/', '', $m[1] ) );
+			}
+		}
+		return $fields;
+	}
+
+	private function config_exists( string $tool ): bool {
+		$names = 'phpcs' === $tool
+			? [ 'phpcs.xml', 'phpcs.xml.dist', '.phpcs.xml', '.phpcs.xml.dist' ]
+			: [ 'phpstan.neon', 'phpstan.neon.dist', 'phpstan.dist.neon' ];
+		foreach ( $names as $name ) {
+			if ( is_file( $name ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private function bin( string $name ): string {
+		// The plugin's vendor/bin, else the one next to this package when it
+		// runs from its own checkout.
+		$dirs = array_filter( [ $GLOBALS['_composer_bin_dir'] ?? null, 'vendor/bin', dirname( __DIR__ ) . '/vendor/bin' ] );
+		foreach ( $dirs as $dir ) {
+			if ( is_file( "$dir/$name" ) ) {
+				return escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( "$dir/$name" );
+			}
+		}
+		fwrite( STDERR, "vendor/bin/$name is missing: run composer install.\n" );
+		return escapeshellarg( "vendor/bin/$name" );
+	}
+
+	private function which( string $command ): bool {
+		exec( 'command -v ' . escapeshellarg( $command ) . ' 2>/dev/null', $output, $code );
+		return 0 === $code;
+	}
+
+	private function exec( string $command, bool $quiet_on_success = false ): bool {
+		if ( $quiet_on_success ) {
+			exec( $command . ' 2>&1', $output, $code );
+			if ( 0 !== $code ) {
+				$this->line( implode( "\n", $output ) );
+			}
+			return 0 === $code;
+		}
+		passthru( $command, $code );
+		return 0 === $code;
+	}
+
+	private function heading( string $name ): void {
+		if ( isset( $this->options['ci'] ) ) {
+			echo "::endgroup::\n::group::$name - " . CHECKS[ $name ] . "\n";
+			return;
+		}
+		echo "\n" . $this->paint( '1;36', "▸ $name" ) . ' ' . $this->paint( '2', CHECKS[ $name ] ) . "\n";
+	}
+
+	private function summary( float $seconds ): int {
+		if ( isset( $this->options['ci'] ) ) {
+			echo "::endgroup::\n";
+		}
+		echo "\n";
+		$failed = [];
+		foreach ( $this->results as $name => [ $result, $time ] ) {
+			[ $status, $reason ] = array_pad( explode( ': ', $result, 2 ), 2, '' );
+			$mark = match ( $status ) {
+				'pass' => $this->paint( '32', '✓' ),
+				'fail' => $this->paint( '31', '✗' ),
+				'warn' => $this->paint( '33', '!' ),
+				default => $this->paint( '2', '–' ),
+			};
+			printf( "%s %-8s %s%s\n", $mark, $name, $this->paint( '2', sprintf( '%.1fs', $time ) ), $reason ? '  ' . $reason : '' );
+			if ( 'fail' === $status ) {
+				$failed[] = $name;
+			}
+		}
+		echo "\n";
+		if ( $failed ) {
+			echo $this->paint( '1;31', 'Failed: ' . implode( ', ', $failed ) ) . "\n";
+			if ( $this->staged() || getenv( 'OWC_HOOK' ) ) {
+				echo $this->paint( '2', 'Fix the problems above. In an emergency, git commit/push --no-verify skips the hook (CI still runs the checks).' ) . "\n";
+			}
+			return 1;
+		}
+		printf( "%s %s\n", $this->paint( '1;32', 'All checks passed' ), $this->paint( '2', sprintf( '(%.1fs)', $seconds ) ) );
+		return 0;
+	}
+
+	private function error( string $message ): void {
+		if ( isset( $this->options['ci'] ) ) {
+			echo '::error::' . $message . "\n";
+			return;
+		}
+		echo $this->paint( '31', $message ) . "\n";
+	}
+
+	private function line( string $message ): void {
+		echo $message . "\n";
+	}
+
+	private function paint( string $code, string $text ): string {
+		return $this->color ? "\033[{$code}m{$text}\033[0m" : $text;
+	}
+
+	private function print_help(): void {
+		$source = (string) file_get_contents( __FILE__ );
+		preg_match( '#/\*\*(.*?)\*/#s', $source, $m );
+		echo preg_replace( '/^\s*\* ?/m', '', trim( preg_replace( '/@package.*$/m', '', $m[1] ) ) ) . "\n";
+	}
+
+	private static function csv( string $value ): array {
+		return array_values( array_filter( array_map( 'trim', explode( ',', $value ) ) ) );
+	}
+
+	private static function parse_options( array $args ): array {
+		$options = [];
+		foreach ( $args as $arg ) {
+			if ( preg_match( '/^--?([a-z-]+)(?:=(.*))?$/', $arg, $m ) ) {
+				$options[ $m[1] ] = $m[2] ?? true;
+			}
+		}
+		return $options;
+	}
+
+	private static function find_root(): string {
+		// A directory with its own composer.json is the project, even inside
+		// another repository (such as this package's test fixtures).
+		if ( is_file( getcwd() . '/composer.json' ) ) {
+			return (string) getcwd();
+		}
+		exec( 'git rev-parse --show-toplevel 2>/dev/null', $output, $code );
+		return 0 === $code && ! empty( $output[0] ) ? $output[0] : (string) getcwd();
+	}
+}
+
+/**
+ * Writes phpcs.xml.dist and phpstan.neon.dist from what the plugin already
+ * uses: its main file, text domain, constant prefix and namespace.
+ */
+final class Init {
+
+	public function __construct( private string $root ) {}
+
+	public function run(): bool {
+		$main = null;
+		foreach ( glob( '*.php' ) ?: [] as $file ) {
+			if ( preg_match( '/^[\s\/*#@]*Plugin Name:/mi', (string) file_get_contents( $file, false, null, 0, 8192 ) ) ) {
+				$main = $file;
+				break;
+			}
+		}
+		if ( ! $main ) {
+			fwrite( STDERR, "No file with a \"Plugin Name:\" header here.\n" );
+			return false;
+		}
+		$header = Runner::read_header( $main );
+		$domain = $header['Text Domain'] ?? basename( $this->root );
+		$paths  = [ $main ];
+		foreach ( [ 'uninstall.php', 'includes', 'src', 'views', 'templates', 'admin', 'public', 'inc', 'classes' ] as $path ) {
+			if ( file_exists( $path ) ) {
+				$paths[] = $path;
+			}
+		}
+
+		$prefixes = $this->prefixes( $main, $domain );
+		$files    = implode( "\n", array_map( static fn( $p ) => "\t<file>$p</file>", $paths ) );
+		$prefix_x = implode( "\n", array_map( static fn( $p ) => "\t\t\t\t<element value=\"$p\"/>", $prefixes ) );
+
+		$this->write(
+			'phpcs.xml.dist',
+			<<<XML
+<?xml version="1.0"?>
+<ruleset name="$domain">
+	<description>Coding standard for $domain: the shared Open WP Club rules.</description>
+
+$files
+
+	<rule ref="OpenWPClub"/>
+
+	<rule ref="WordPress.WP.I18n">
+		<properties>
+			<property name="text_domain" type="array">
+				<element value="$domain"/>
+			</property>
+		</properties>
+	</rule>
+
+	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
+		<properties>
+			<property name="prefixes" type="array">
+$prefix_x
+			</property>
+		</properties>
+	</rule>
+</ruleset>
+
+XML
+		);
+
+		$neon_paths = implode( "\n", array_map( static fn( $p ) => "\t\t- $p", $paths ) );
+		$woo        = $this->uses_woocommerce() ? "\n\tscanFiles:\n\t\t- vendor/php-stubs/woocommerce-stubs/woocommerce-stubs.php" : '';
+		$this->write(
+			'phpstan.neon.dist',
+			<<<NEON
+includes:
+	- vendor/openwpclub/dev-tools/phpstan/openwpclub.neon
+	- phpstan-baseline.neon
+
+parameters:
+	paths:
+$neon_paths$woo
+
+NEON
+		);
+		if ( ! is_file( 'phpstan-baseline.neon' ) ) {
+			$this->write( 'phpstan-baseline.neon', "parameters:\n\tignoreErrors: []\n" );
+		}
+		if ( $woo ) {
+			echo "This plugin uses WooCommerce: run composer require --dev php-stubs/woocommerce-stubs\n";
+		}
+		echo "Next: vendor/bin/owc-check --baseline, then vendor/bin/owc-check\n";
+		return true;
+	}
+
+	private function prefixes( string $main, string $domain ): array {
+		$source   = (string) file_get_contents( $main );
+		$prefixes = [];
+		if ( preg_match( '/^namespace\s+([A-Za-z0-9_\\\\]+)\s*;/m', $source, $m ) ) {
+			$prefixes[] = $m[1];
+		}
+		if ( preg_match( '/define\(\s*[\'"]([A-Z0-9_]+?)_VERSION[\'"]/', $source, $m ) ) {
+			$prefixes[] = strtolower( $m[1] );
+		}
+		$prefixes[] = str_replace( '-', '_', strtolower( $domain ) );
+		return array_values( array_unique( array_filter( $prefixes, static fn( $p ) => strlen( $p ) >= 3 && 'wp' !== $p ) ) );
+	}
+
+	private function uses_woocommerce(): bool {
+		exec( 'git grep -l -E "\\b(wc_get_|WC_|WooCommerce)" -- "*.php" 2>/dev/null', $output );
+		return (bool) $output;
+	}
+
+	private function write( string $file, string $content ): void {
+		if ( is_file( $file ) ) {
+			echo "$file exists: left as it is.\n";
+			return;
+		}
+		file_put_contents( $file, $content );
+		echo "Wrote $file\n";
+	}
+}
+
+exit( ( new Runner( $argv ) )->run() );

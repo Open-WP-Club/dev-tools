@@ -1,0 +1,90 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Installs the Open WP Club git hooks in the current repository.
+ *
+ *   owc-hooks install     pre-commit runs owc-check --staged, pre-push runs owc-check
+ *   owc-hooks uninstall   removes them
+ *
+ * The plugin's composer.json runs "owc-hooks install" after composer install
+ * and update, so every clone gets the hooks. A hook this tool did not write is
+ * never replaced. The hooks are not installed on CI.
+ *
+ * @package OpenWPClub\DevTools
+ */
+
+declare( strict_types=1 );
+
+const MARKER = '# Installed by openwpclub/dev-tools (owc-hooks).';
+
+const HOOKS = [
+	'pre-commit' => 'vendor/bin/owc-check --staged',
+	'pre-push'   => 'vendor/bin/owc-check',
+];
+
+$action = $argv[1] ?? 'install';
+
+if ( getenv( 'CI' ) || getenv( 'OWC_NO_HOOKS' ) ) {
+	exit( 0 );
+}
+
+exec( 'git rev-parse --git-path hooks 2>/dev/null', $output, $code );
+if ( 0 !== $code || empty( $output[0] ) ) {
+	// Not a git checkout, such as a package installed from a zip.
+	exit( 0 );
+}
+exec( 'git rev-parse --show-toplevel 2>/dev/null', $top );
+$dir = $output[0];
+if ( ! str_starts_with( $dir, '/' ) && ! empty( $top[0] ) ) {
+	$dir = $top[0] . '/' . $dir;
+}
+
+exec( 'git config --get core.hooksPath 2>/dev/null', $hooks_path );
+if ( ! empty( $hooks_path[0] ) ) {
+	fwrite( STDERR, "owc-hooks: core.hooksPath is set to {$hooks_path[0]}; installing the hooks there.\n" );
+}
+
+if ( ! is_dir( $dir ) ) {
+	mkdir( $dir, 0755, true );
+}
+
+foreach ( HOOKS as $hook => $command ) {
+	$file    = $dir . '/' . $hook;
+	$ours    = is_file( $file ) && str_contains( (string) file_get_contents( $file ), MARKER );
+	$foreign = is_file( $file ) && ! $ours && ! str_ends_with( $file, '.sample' );
+
+	if ( 'uninstall' === $action ) {
+		if ( $ours ) {
+			unlink( $file );
+			echo "owc-hooks: removed $hook\n";
+		}
+		continue;
+	}
+
+	if ( $foreign ) {
+		fwrite( STDERR, "owc-hooks: $file exists and was not written by owc-hooks: left as it is. Add \"$command\" to it yourself.\n" );
+		continue;
+	}
+
+	$marker   = MARKER;
+	$skip_env = 'pre-commit' === $hook ? 'OWC_SKIP_PRECOMMIT' : 'OWC_SKIP_PREPUSH';
+	$script   = <<<SH
+#!/bin/sh
+$marker
+# Runs the Open WP Club checks before every $hook. Skip once with --no-verify
+# or $skip_env=1; remove with vendor/bin/owc-hooks uninstall.
+[ -n "\$$skip_env" ] && exit 0
+cd "\$(git rev-parse --show-toplevel)" || exit 1
+if [ ! -x vendor/bin/owc-check ]; then
+	echo "owc-check is not installed: run composer install. Skipping the checks." >&2
+	exit 0
+fi
+OWC_HOOK=$hook exec $command
+
+SH;
+	file_put_contents( $file, $script );
+	chmod( $file, 0755 );
+	if ( ! $ours ) {
+		echo "owc-hooks: installed $hook\n";
+	}
+}

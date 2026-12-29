@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<ruleset name="good-plugin">
+	<file>good-plugin.php</file>
+	<file>includes</file>
+	<rule ref="OpenWPClub"/>
+	<rule ref="WordPress.WP.I18n">
+		<properties>
+			<property name="text_domain" type="array">
+				<element value="good-plugin"/>
+			</property>
+		</properties>
+	</rule>
+	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
+		<properties>
+			<property name="prefixes" type="array">
+				<element value="good_plugin"/>
+			</property>
+		</properties>
+	</rule>
+</ruleset>

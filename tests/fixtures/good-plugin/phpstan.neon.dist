@@ -1,0 +1,7 @@
+includes:
+	- ../../../phpstan/openwpclub.neon
+
+parameters:
+	paths:
+		- good-plugin.php
+		- includes

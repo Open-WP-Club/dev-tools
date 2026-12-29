@@ -1,0 +1,37 @@
+# Shared PHPStan settings for Open WP Club plugins. Include it from the
+# plugin's phpstan.neon.dist:
+#
+#   includes:
+#     - vendor/openwpclub/dev-tools/phpstan/openwpclub.neon
+#     - phpstan-baseline.neon
+#   parameters:
+#     paths:
+#       - my-plugin.php
+#       - includes
+#       - views
+#
+# Add WooCommerce stubs in plugins that need them:
+#   scanFiles:
+#     - vendor/php-stubs/woocommerce-stubs/woocommerce-stubs.php
+
+includes:
+	# WordPress core stubs and return types of WordPress functions.
+	- %rootDir%/../../szepeviktor/phpstan-wordpress/extension.neon
+
+parameters:
+	# Level 5: argument and return types are checked, without demanding a type
+	# on everything. Raise it in a plugin once that plugin is clean.
+	level: 5
+	# The oldest PHP the plugins support.
+	phpVersion: 80200
+	treatPhpDocTypesAsCertain: false
+	reportUnmatchedIgnoredErrors: false
+	bootstrapFiles:
+		- bootstrap.php
+	ignoreErrors:
+		# Templates get their variables from the function that includes them.
+		-
+			identifier: variable.undefined
+			paths:
+				- */views/*
+				- */templates/*

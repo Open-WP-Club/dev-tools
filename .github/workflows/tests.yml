@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    name: Self-test (PHP ${{ matrix.php }})
+    strategy:
+      matrix:
+        # The oldest PHP the plugins support and the one CI runs on.
+        php: ['8.2', '8.6']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Lint the scripts
+        run: for f in bin/owc-check bin/owc-hooks phpstan/bootstrap.php; do php -l "$f"; done
+
+      - name: Run the self-tests
+        run: composer test
