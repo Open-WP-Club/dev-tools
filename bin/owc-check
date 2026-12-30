@@ -459,7 +459,8 @@ final class Runner {
 			$this->heading( 'phpcs' );
 			@unlink( 'phpcs.baseline.xml' );
 			// PHPCS exits non-zero when it finds anything: that is the point here.
-			$this->exec( $this->bin( 'phpcs' ) . ' -q --report=\\\\DR\\\\CodeSnifferBaseline\\\\Reports\\\\Baseline --report-file=phpcs.baseline.xml' );
+			// --basepath=. keeps the paths relative, so the baseline matches on CI.
+			$this->exec( $this->bin( 'phpcs' ) . ' -q --basepath=. --report=\\\\DR\\\\CodeSnifferBaseline\\\\Reports\\\\Baseline --report-file=phpcs.baseline.xml' );
 			$ok = is_file( 'phpcs.baseline.xml' ) && $ok;
 			$this->line( is_file( 'phpcs.baseline.xml' ) ? 'Wrote phpcs.baseline.xml' : 'Could not write phpcs.baseline.xml' );
 		}

@@ -26,6 +26,23 @@ for name in files secrets header license guard phpcs; do
 done
 expect 0 bad-plugin --only=lint
 
+# Baselines are written with relative paths, so they match on CI too. (The
+# baseline plugin reads phpcs.baseline.xml next to the project's vendor/, so
+# matching itself can only be tried in a real plugin checkout.)
+tmp=$(mktemp -d)
+cp -R "$root/tests/fixtures/bad-plugin/." "$tmp/"
+sed -i.bak "s#../../../phpstan/#$root/phpstan/#" "$tmp/phpstan.neon.dist" && rm "$tmp/phpstan.neon.dist.bak"
+mkdir -p "$tmp/vendor/bin"
+for tool in phpcs phpstan; do ln -s "$root/vendor/bin/$tool" "$tmp/vendor/bin/$tool"; done
+( cd "$tmp" && php "$check" --baseline >/dev/null 2>&1 )
+if grep -q 'file="includes/output.php"' "$tmp/phpcs.baseline.xml" 2>/dev/null && ! grep -q 'file="/' "$tmp/phpcs.baseline.xml"; then
+	echo "ok   baseline paths are relative"
+else
+	echo "FAIL baseline paths are not relative"
+	failures=$((failures + 1))
+fi
+rm -rf "$tmp"
+
 # Hooks: install into a throwaway repository and block a bad commit.
 tmp=$(mktemp -d)
 cp -R "$root/tests/fixtures/good-plugin/." "$tmp/"
