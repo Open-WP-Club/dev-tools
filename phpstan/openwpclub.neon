@@ -28,6 +28,9 @@ parameters:
 	reportUnmatchedIgnoredErrors: false
 	bootstrapFiles:
 		- bootstrap.php
+	# WP-CLI commands extend WP_CLI_Command.
+	scanFiles:
+		- %rootDir%/../../php-stubs/wp-cli-stubs/wp-cli-stubs.php
 	ignoreErrors:
 		# Templates get their variables from the function that includes them.
 		-

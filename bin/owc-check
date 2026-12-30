@@ -366,8 +366,9 @@ final class Runner {
 			$args = ' ' . implode( ' ', array_map( 'escapeshellarg', $files ) );
 		}
 		if ( isset( $this->options['fix'] ) ) {
-			// == to === changes behaviour: that fix is left to a person.
-			$this->exec( $this->bin( 'phpcbf' ) . ' -q --exclude=Universal.Operators.StrictComparisons' . $args );
+			// == to === and include to require change behaviour: those fixes are
+			// left to a person.
+			$this->exec( $this->bin( 'phpcbf' ) . ' -q --exclude=Universal.Operators.StrictComparisons,PEAR.Files.IncludingFile' . $args );
 		}
 		$ok = $this->exec( $this->bin( 'phpcs' ) . $args );
 		if ( ! $ok && ! isset( $this->options['fix'] ) ) {
@@ -398,6 +399,13 @@ final class Runner {
 				static fn( $f ) => preg_match( '/\.(c|m)?js$/', $f ) && ! preg_match( '/(\.min\.js$|(^|\/)(vendor|node_modules|build|dist)\/)/', $f ) && is_file( $f )
 			)
 		);
+		$package = is_file( 'package.json' ) ? json_decode( (string) file_get_contents( 'package.json' ), true ) : null;
+		// Sources that a bundler compiles (JSX, imports) are not plain
+		// JavaScript: only the files that ship as they are get node --check.
+		$tools = array_keys( array_merge( (array) ( $package['devDependencies'] ?? [] ), (array) ( $package['dependencies'] ?? [] ) ) );
+		if ( preg_grep( '#^(@wordpress/scripts|@babel/|webpack|vite|esbuild|rollup|typescript)#', $tools ) ) {
+			$sources = array_values( array_filter( $sources, static fn( $f ) => str_starts_with( $f, 'assets/' ) ) );
+		}
 		if ( ! $sources ) {
 			return 'skip: no JavaScript';
 		}
@@ -412,7 +420,6 @@ final class Runner {
 			return $ok ? 'pass' : 'fail';
 		}
 
-		$package = is_file( 'package.json' ) ? json_decode( (string) file_get_contents( 'package.json' ), true ) : null;
 		if ( ! empty( $package['scripts']['test'] ) ) {
 			if ( ! is_dir( 'node_modules' ) && ! empty( $package['devDependencies'] ) ) {
 				$ok = $this->exec( 'npm ci --no-audit --no-fund --silent' ) && $ok;
