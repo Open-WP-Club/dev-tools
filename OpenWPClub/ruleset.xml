@@ -63,4 +63,12 @@
 		<exclude-pattern>*/views/*</exclude-pattern>
 		<exclude-pattern>*/templates/*</exclude-pattern>
 	</rule>
+	<!-- "Prefix is too short" is about the prefixes in phpcs.xml.dist, not about
+	     the code. PHPCS reports it on the first file each parallel worker reads,
+	     so which files get it changes from run to run and a baseline cannot hold
+	     it. Plugins keep their short prefixes: renaming stored options and hooks
+	     would break existing sites. -->
+	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
+		<exclude name="WordPress.NamingConventions.PrefixAllGlobals.ShortPrefixPassed"/>
+	</rule>
 </ruleset>
