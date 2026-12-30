@@ -14,6 +14,7 @@
 		<properties>
 			<property name="prefixes" type="array">
 				<element value="good_plugin"/>
+				<element value="GoodPlugin"/>
 			</property>
 		</properties>
 	</rule>

@@ -198,14 +198,16 @@ final class Runner {
 		if ( ! empty( $header['Requires at least'] ) && version_compare( $header['Requires at least'], '6.8', '<' ) ) {
 			$problems[] = "Requires at least is {$header['Requires at least']}: the plugins require WordPress 6.8";
 		}
+		$warnings = [];
 		if ( ! empty( $header['Version'] ) ) {
-			$source = (string) file_get_contents( $main );
-			if ( preg_match( '/define\(\s*[\'"]([A-Z0-9_]+_VERSION)[\'"]\s*,\s*[\'"]([^\'"]+)[\'"]/', $source, $m ) ) {
-				if ( $m[2] !== $header['Version'] ) {
-					$problems[] = "{$m[1]} is {$m[2]} but the header Version is {$header['Version']}: bump them together";
+			$versions = $this->declared_versions( $main );
+			foreach ( $versions as $name => $value ) {
+				if ( $value !== $header['Version'] ) {
+					$problems[] = "$name is $value but the header Version is {$header['Version']}: bump them together";
 				}
-			} elseif ( ! preg_match( '/const\s+VERSION\s*=\s*[\'"]' . preg_quote( $header['Version'], '/' ) . '[\'"]/', $source ) ) {
-				$problems[] = 'no <PREFIX>_VERSION constant matching the header Version (use it for every enqueue)';
+			}
+			if ( ! $versions ) {
+				$warnings[] = 'no <PREFIX>_VERSION constant: add one next to the header and use it for every enqueue';
 			}
 			if ( is_file( 'readme.txt' ) && preg_match( '/^Stable tag:\s*(\S+)/mi', (string) file_get_contents( 'readme.txt' ), $m ) && $m[1] !== $header['Version'] ) {
 				$problems[] = "readme.txt Stable tag is {$m[1]} but the header Version is {$header['Version']}";
@@ -214,12 +216,44 @@ final class Runner {
 
 		if ( $problems ) {
 			$this->error( "$main:" );
-			foreach ( $problems as $problem ) {
+			foreach ( array_merge( $problems, $warnings ) as $problem ) {
 				$this->line( '  ' . $problem );
 			}
 			return 'fail';
 		}
+		if ( $warnings ) {
+			return 'warn: ' . implode( '; ', $warnings );
+		}
 		return 'pass';
+	}
+
+	/**
+	 * The plugin's own version constants and properties, name => value: a
+	 * define( '<PREFIX>_VERSION' ) in the main file, or a VERSION or
+	 * PLUGIN_VERSION class constant or a $version property in a shipped file.
+	 */
+	private function declared_versions( string $main ): array {
+		$found    = [];
+		// Constants for API, database or minimum versions are not the plugin's.
+		$not_ours = '/_(API|DB|DATABASE|SCHEMA|MIN|MINIMUM|MAX|REQUIRED|WC|WP|PHP|TESTED)_VERSION$/';
+		$source   = (string) file_get_contents( $main );
+		if ( preg_match_all( '/define\(\s*[\'"]([A-Z0-9_]+_VERSION)[\'"]\s*,\s*[\'"]([^\'"]+)[\'"]/', $source, $matches, PREG_SET_ORDER ) ) {
+			foreach ( $matches as [ , $name, $value ] ) {
+				if ( ! preg_match( $not_ours, $name ) ) {
+					$found[ $name ] = $value;
+				}
+			}
+		}
+		foreach ( $this->php_files( true ) as $file ) {
+			$code = (string) file_get_contents( $file );
+			if ( preg_match_all( '/\b(?:const\s+(VERSION|PLUGIN_VERSION)|(?:public|private|protected|static|var)[\w\s?]*\$(version|plugin_version))\s*=\s*[\'"](\d+\.\d+[^\'"]*)[\'"]/', $code, $matches, PREG_SET_ORDER ) ) {
+				foreach ( $matches as $m ) {
+					$name                   = '' !== $m[1] ? $m[1] : '$' . $m[2];
+					$found[ "$file: $name" ] = $m[3];
+				}
+			}
+		}
+		return $found;
 	}
 
 	private function check_license(): string {
@@ -261,9 +295,9 @@ final class Runner {
 				}
 				continue;
 			}
-			// An empty "Silence is golden" index.php has nothing to protect.
-			$code = trim( (string) preg_replace( '#<\?php|//.*|/\*.*?\*/|\#.*#s', '', $source ) );
-			if ( '' === $code ) {
+			// A file that only declares classes and functions (or an empty
+			// "Silence is golden" index.php) runs nothing when opened directly.
+			if ( self::declarations_only( $source ) ) {
 				continue;
 			}
 			$head = substr( $source, 0, 3000 );
@@ -279,6 +313,44 @@ final class Runner {
 			return 'fail';
 		}
 		return 'pass';
+	}
+
+	/** True when the code's top level only declares (namespace, use, classes, functions) or returns a config array. */
+	private static function declarations_only( string $source ): bool {
+		$declare = [ T_NAMESPACE, T_USE, T_DECLARE, T_CLASS, T_INTERFACE, T_TRAIT, T_ENUM, T_FUNCTION, T_ABSTRACT, T_FINAL, T_READONLY, T_ATTRIBUTE, T_RETURN ];
+		$skip    = [ T_WHITESPACE, T_COMMENT, T_DOC_COMMENT, T_OPEN_TAG, T_CLOSE_TAG ];
+		$depth   = 0;
+		$start   = true;
+		foreach ( token_get_all( $source ) as $token ) {
+			$id = is_array( $token ) ? $token[0] : $token;
+			if ( in_array( $id, $skip, true ) ) {
+				continue;
+			}
+			if ( T_INLINE_HTML === $id ) {
+				// HTML inside a method only prints when the method runs.
+				if ( 0 === $depth && '' !== trim( $token[1] ) ) {
+					return false;
+				}
+				continue;
+			}
+			if ( 0 === $depth && $start ) {
+				if ( ! in_array( $id, $declare, true ) ) {
+					return false;
+				}
+				$start = false;
+			}
+			if ( '{' === $id || T_CURLY_OPEN === $id || T_DOLLAR_OPEN_CURLY_BRACES === $id ) {
+				++$depth;
+			} elseif ( '}' === $id ) {
+				--$depth;
+				if ( 0 === $depth ) {
+					$start = true;
+				}
+			} elseif ( ';' === $id && 0 === $depth ) {
+				$start = true;
+			}
+		}
+		return true;
 	}
 
 	private function check_phpcs(): string {
