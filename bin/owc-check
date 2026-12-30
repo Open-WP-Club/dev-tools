@@ -421,11 +421,30 @@ final class Runner {
 			return $ok ? 'pass' : 'fail';
 		}
 
-		if ( ! empty( $package['scripts']['test'] ) ) {
-			if ( ! is_dir( 'node_modules' ) && ! empty( $package['devDependencies'] ) ) {
-				$ok = $this->exec( 'npm ci --no-audit --no-fund --silent' ) && $ok;
+		$scripts = (array) ( $package['scripts'] ?? [] );
+		$script  = null;
+		foreach ( [ 'test', 'test:js' ] as $name ) {
+			if ( ! empty( $scripts[ $name ] ) && ! str_contains( (string) $scripts[ $name ], 'no test specified' ) ) {
+				$script = $name;
+				break;
 			}
-			$ok = $this->exec( 'npm test --silent' ) && $ok;
+		}
+		if ( $script ) {
+			// The plugin's own test script, with its own package manager.
+			$manager = ( is_file( 'pnpm-lock.yaml' ) || str_starts_with( (string) ( $package['packageManager'] ?? '' ), 'pnpm' ) ) ? 'pnpm'
+				: ( is_file( 'yarn.lock' ) ? 'yarn' : 'npm' );
+			if ( ! $this->which( $manager ) ) {
+				return "warn: the JavaScript tests need $manager, which is not installed";
+			}
+			if ( ! is_dir( 'node_modules' ) ) {
+				$install = [
+					'npm'  => is_file( 'package-lock.json' ) ? 'npm ci --no-audit --no-fund --silent' : 'npm install --no-audit --no-fund --silent',
+					'pnpm' => 'pnpm install --frozen-lockfile --silent',
+					'yarn' => 'yarn install --frozen-lockfile --silent',
+				];
+				$ok = $this->exec( $install[ $manager ] ) && $ok;
+			}
+			$ok = $this->exec( "$manager run --silent " . escapeshellarg( $script ) ) && $ok;
 		} else {
 			$tests = glob( 'tests/js/*.test.{cjs,mjs,js}', GLOB_BRACE ) ?: [];
 			if ( $tests ) {
@@ -744,37 +763,48 @@ final class Init {
 		$files    = implode( "\n", array_map( static fn( $p ) => "\t<file>$p</file>", $paths ) );
 		$prefix_x = implode( "\n", array_map( static fn( $p ) => "\t\t\t\t<element value=\"$p\"/>", $prefixes ) );
 
-		$this->write(
-			'phpcs.xml.dist',
-			<<<XML
-<?xml version="1.0"?>
-<ruleset name="$domain">
-	<description>Coding standard for $domain: the shared Open WP Club rules.</description>
+		$own_phpcs   = array_values( array_filter( [ 'phpcs.xml', '.phpcs.xml', '.phpcs.xml.dist' ], 'is_file' ) );
+		$own_phpstan = array_values( array_filter( [ 'phpstan.neon', 'phpstan.dist.neon' ], 'is_file' ) );
+		if ( $own_phpcs ) {
+			echo "{$own_phpcs[0]} exists and PHPCS reads it first: add <rule ref=\"OpenWPClub\"/> to it instead of a new phpcs.xml.dist.\n";
+		} else {
+			$this->write(
+				'phpcs.xml.dist',
+				<<<XML
+	<?xml version="1.0"?>
+	<ruleset name="$domain">
+		<description>Coding standard for $domain: the shared Open WP Club rules.</description>
 
-$files
+	$files
 
-	<rule ref="OpenWPClub"/>
+		<rule ref="OpenWPClub"/>
 
-	<rule ref="WordPress.WP.I18n">
-		<properties>
-			<property name="text_domain" type="array">
-				<element value="$domain"/>
-			</property>
-		</properties>
-	</rule>
+		<rule ref="WordPress.WP.I18n">
+			<properties>
+				<property name="text_domain" type="array">
+					<element value="$domain"/>
+				</property>
+			</properties>
+		</rule>
 
-	<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
-		<properties>
-			<property name="prefixes" type="array">
-$prefix_x
-			</property>
-		</properties>
-	</rule>
-</ruleset>
+		<rule ref="WordPress.NamingConventions.PrefixAllGlobals">
+			<properties>
+				<property name="prefixes" type="array">
+	$prefix_x
+				</property>
+			</properties>
+		</rule>
+	</ruleset>
 
-XML
-		);
+	XML
+			);
+		}
 
+		if ( $own_phpstan ) {
+			echo "{$own_phpstan[0]} exists and PHPStan reads it first: include vendor/openwpclub/dev-tools/phpstan/openwpclub.neon from it.\n";
+			echo "Next: vendor/bin/owc-check --baseline, then vendor/bin/owc-check\n";
+			return true;
+		}
 		$neon_paths = implode( "\n", array_map( static fn( $p ) => "\t\t- $p", $paths ) );
 		$woo        = $this->uses_woocommerce() ? "\n\tscanFiles:\n\t\t- vendor/php-stubs/woocommerce-stubs/woocommerce-stubs.php" : '';
 		$this->write(
