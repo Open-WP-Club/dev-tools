@@ -390,7 +390,10 @@ final class Runner {
 		if ( ! is_file( 'phpunit.xml.dist' ) && ! is_file( 'phpunit.xml' ) ) {
 			return 'warn: no PHPUnit tests (tests/Unit/*Test.php and phpunit.xml.dist)';
 		}
-		return $this->exec( $this->bin( 'phpunit' ) . ' --no-progress' ) ? 'pass' : 'fail';
+		// --no-progress came with PHPUnit 10; older versions refuse it.
+		$version  = (string) shell_exec( $this->bin( 'phpunit' ) . ' --version 2>/dev/null' );
+		$progress = preg_match( '/PHPUnit (\d+)\./', $version, $m ) && (int) $m[1] < 10 ? '' : ' --no-progress';
+		return $this->exec( $this->bin( 'phpunit' ) . $progress ) ? 'pass' : 'fail';
 	}
 
 	private function check_js(): string {
@@ -404,10 +407,12 @@ final class Runner {
 		// Sources that a bundler compiles (JSX, imports) are not plain
 		// JavaScript: only the files that ship as they are get node --check.
 		$tools = array_keys( array_merge( (array) ( $package['devDependencies'] ?? [] ), (array) ( $package['dependencies'] ?? [] ) ) );
+		$any   = (bool) $sources;
 		if ( preg_grep( '#^(@wordpress/scripts|@babel/|webpack|vite|esbuild|rollup|typescript)#', $tools ) ) {
-			$sources = array_values( array_filter( $sources, static fn( $f ) => str_starts_with( $f, 'assets/' ) ) );
+			// Under a bundler, src/ folders hold its sources (JSX, imports), even inside assets/.
+			$sources = array_values( array_filter( $sources, static fn( $f ) => str_starts_with( $f, 'assets/' ) && ! preg_match( '#(^|/)src/#', $f ) ) );
 		}
-		if ( ! $sources ) {
+		if ( ! $any ) {
 			return 'skip: no JavaScript';
 		}
 		if ( ! $this->which( 'node' ) ) {
