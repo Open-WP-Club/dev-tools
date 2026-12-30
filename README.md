@@ -22,7 +22,7 @@ Shared quality checks for [Open WP Club](https://openwpclub.com/) WordPress plug
 
 ## Git hooks
 
-`composer install` installs two hooks (not on CI):
+`composer install` installs two hooks (not on CI, and not with `--no-dev`, which the release package uses):
 
 - **pre-commit** runs `owc-check --staged`: `files`, `secrets`, `lint`, `header`, `guard`, `phpcs` and `js`, on the staged files only. It takes about a second.
 - **pre-push** runs every check.
@@ -49,8 +49,8 @@ In the plugin's `composer.json`:
 	},
 	"scripts": {
 		"check": "owc-check",
-		"post-install-cmd": "owc-hooks install",
-		"post-update-cmd": "owc-hooks install"
+		"post-install-cmd": "test ! -f vendor/bin/owc-hooks || vendor/bin/owc-hooks install",
+		"post-update-cmd": "test ! -f vendor/bin/owc-hooks || vendor/bin/owc-hooks install"
 	}
 }
 ```
