@@ -572,7 +572,8 @@ final class Runner {
 					if ( ! str_ends_with( $file, '.php' ) || preg_match( '#(^|/)(vendor|node_modules)/#', $file ) ) {
 						return false;
 					}
-					if ( $shipped && preg_match( '#^(tests?|bin|\.github)/|\.l10n\.php$#', $file ) ) {
+					// Tests, tools and PHPStan bootstrap files (phpstan*.php in the root) are not in the release zip.
+					if ( $shipped && preg_match( '#^(tests?|bin|\.github)/|^phpstan[^/]*\.php$|\.l10n\.php$#', $file ) ) {
 						return false;
 					}
 					return true;
