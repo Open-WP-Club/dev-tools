@@ -366,9 +366,10 @@ final class Runner {
 			$args = ' ' . implode( ' ', array_map( 'escapeshellarg', $files ) );
 		}
 		if ( isset( $this->options['fix'] ) ) {
-			// == to === and include to require change behaviour: those fixes are
-			// left to a person.
-			$this->exec( $this->bin( 'phpcbf' ) . ' -q --exclude=Universal.Operators.StrictComparisons,PEAR.Files.IncludingFile' . $args );
+			// These fixes change behaviour, so they are left to a person: == to ===,
+			// include to require, whitespace PHPCBF puts into the HTML around <?php,
+			// and placeholders in translatable strings (it breaks the translations).
+			$this->exec( $this->bin( 'phpcbf' ) . ' -q --exclude=Universal.Operators.StrictComparisons,PEAR.Files.IncludingFile,Squiz.PHP.EmbeddedPhp,WordPress.WP.I18n' . $args );
 		}
 		$ok = $this->exec( $this->bin( 'phpcs' ) . $args );
 		if ( ! $ok && ! isset( $this->options['fix'] ) ) {
